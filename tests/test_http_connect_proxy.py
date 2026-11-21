@@ -1,5 +1,7 @@
 """Loopback CONNECT proxy tests; no external network access."""
 
+import io
+import json
 import os
 import select
 import shlex
@@ -10,7 +12,9 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,9 +31,25 @@ def client_socket(address):
         yield client
 
 
+def rejected_status(address, request):
+    with client_socket(address) as client, client.makefile("rb") as reader:
+        client.sendall(request)
+        response = reader.readline()
+    return int(response.split(b" ", 2)[1])
+
+
+def read_log(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
-        self.server = proxy.ThreadedProxy(("127.0.0.1", 0))
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        directory = resources.enter_context(tempfile.TemporaryDirectory())
+        self.log_path = Path(directory) / "connections.jsonl"
+        self.log = resources.enter_context(proxy.ConnectionLog(self.log_path))
+        self.server = proxy.ThreadedProxy(("127.0.0.1", 0), self.log)
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
@@ -55,7 +75,7 @@ class ProtocolTests(unittest.TestCase):
             connect.assert_not_called()
 
     def test_arbitrary_hosts_on_port_443_are_contacted(self):
-        for host in ("example.com", "updates.vendor.example", "127.0.0.1"):
+        for host in ("example.com", "updates.vendor.example", "127.0.0.1", "10.0.0.1"):
             with (
                 self.subTest(host=host),
                 patch.object(proxy.socket, "create_connection", side_effect=OSError) as connect,
@@ -64,6 +84,92 @@ class ProtocolTests(unittest.TestCase):
                 client.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode())
                 self.assertIn(b"502 Bad Gateway", client.recv(4096))
                 connect.assert_called_once_with((host, 443), timeout=15)
+
+    def test_logs_rejections_and_separate_upstream_failure_reasons(self):
+        address = self.server.server_address
+        for error in (socket.gaierror("dns failed"), ConnectionRefusedError("connect failed")):
+            with patch.object(proxy.socket, "create_connection", side_effect=error):
+                self.assertEqual(rejected_status(address, b"CONNECT mirror.example:443 HTTP/1.1\r\n\r\n"), 502)
+        self.assertEqual(rejected_status(address, b"CONNECT mirror.example:80 HTTP/1.1\r\n\r\n"), 403)
+        self.assertEqual(rejected_status(address, b"GET /private-token HTTP/1.1\r\n\r\n"), 405)
+        self.assertEqual(rejected_status(address, b"CONNECT \xff:443 HTTP/1.1\r\n\r\n"), 400)
+        self.assertEqual(rejected_status(address, b"CONNECT mirror.example:bad HTTP/1.1\r\n\r\n"), 502)
+        rows = read_log(self.log_path)
+        self.assertEqual([(row["status"], row["result"], row["reason"]) for row in rows], [
+            (502, "failure", "dns_error"),
+            (502, "failure", "connect_error"),
+            (403, "denied", "port_not_allowed"),
+            (405, "denied", "method_not_allowed"),
+            (400, "denied", "invalid_request"),
+            (502, "failure", "invalid_port"),
+        ])
+        self.assertEqual([(row["host"], row["port"]) for row in rows[:3]], [
+            ("mirror.example", 443), ("mirror.example", 443), ("mirror.example", 80),
+        ])
+        self.assertTrue(all(row["ip"] is None for row in rows))
+        self.assertNotIn("private-token", self.log_path.read_text(encoding="utf-8"))
+
+    def test_header_limit_excludes_early_data_and_logs_only_connection_metadata(self):
+        prefix = b"CONNECT mirror.example:443 HTTP/1.1\r\nProxy-Authorization: secret-header\r\nX-Pad: "
+        end = b"\r\n\r\n"
+        header = prefix + b"a" * (proxy.MAX_HEADER - len(prefix) - len(end)) + end
+        payload = b"early bytes including secret-payload"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            upstream = socket.create_connection(listener.getsockname())
+            self.addCleanup(upstream.close)
+            peer, _ = listener.accept()
+        peer.settimeout(3)
+        with (
+            peer, patch.object(proxy.socket, "create_connection", return_value=upstream),
+            client_socket(self.server.server_address) as client, peer.makefile("rb") as reader,
+        ):
+            client.sendall(header + payload)
+            client.shutdown(socket.SHUT_WR)
+            self.assertIn(b"200 Connection Established", client.recv(4096))
+            self.assertEqual(reader.read(), payload)
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+        row, = read_log(self.log_path)
+        self.assertIsNotNone(datetime.fromisoformat(row.pop("timestamp")).utcoffset())
+        self.assertEqual(row, {
+            "host": "mirror.example", "port": 443, "ip": "127.0.0.1", "status": 200,
+            "result": "success", "reason": "connected",
+        })
+
+        oversized = prefix + b"a" * (proxy.MAX_HEADER - len(prefix) - len(end) + 1) + end
+        self.assertEqual(rejected_status(self.server.server_address, oversized), 431)
+        self.assertEqual(read_log(self.log_path)[1]["reason"], "header_too_large")
+
+    def test_concurrent_requests_leave_complete_distinct_rows(self):
+        hosts = [f"mirror-{number}.example" for number in range(12)]
+
+        def request(host):
+            request_line = f"CONNECT {host}:80 HTTP/1.1\r\n\r\n".encode()
+            return rejected_status(self.server.server_address, request_line)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(list(workers.map(request, hosts)), [403] * len(hosts))
+        self.assertCountEqual([row["host"] for row in read_log(self.log_path)], hosts)
+
+    def test_log_write_failure_warns_and_still_relays(self):
+        upstream, peer = socket.socketpair()
+        self.addCleanup(upstream.close)
+        peer.settimeout(3)
+        with (
+            peer, patch.object(proxy.socket, "create_connection", return_value=upstream),
+            patch.object(proxy.os, "write", side_effect=OSError("disk full")),
+            redirect_stderr(io.StringIO()) as warning,
+            client_socket(self.server.server_address) as client,
+        ):
+            client.sendall(b"CONNECT mirror.example:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200 Connection Established", client.recv(4096))
+            client.sendall(b"still works")
+            self.assertEqual(peer.recv(32), b"still works")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+        self.assertIn("disk full", warning.getvalue())
 
     def test_allowed_connect_relays_bytes_in_both_directions(self):
         upstream, peer = socket.socketpair()
@@ -75,9 +181,8 @@ class ProtocolTests(unittest.TestCase):
             proxy.socket, "create_connection", return_value=upstream
         ) as connect:
             with client_socket(self.server.server_address) as client:
-                client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+                client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\n\r\nrequest bytes")
                 self.assertIn(b"200 Connection Established", client.recv(4096))
-                client.sendall(b"request bytes")
                 self.assertEqual(peer.recv(4096), b"request bytes")
                 peer.sendall(b"response bytes")
                 self.assertEqual(client.recv(4096), b"response bytes")
@@ -178,6 +283,7 @@ class CommandLineTests(unittest.TestCase):
             port = reservation.getsockname()[1]
         process = subprocess.Popen(
             [sys.executable, str(REPO / "http_connect_proxy.py"), str(port), *options],
+            env=dict(os.environ, TUNNEL_LOG_FILE=str(Path(directory) / "connections.jsonl")),
             cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -202,21 +308,40 @@ class CommandLineTests(unittest.TestCase):
                 process.communicate()
 
     def test_starts_from_an_unrelated_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "connections.jsonl"
+            hosts = ("first.example", "second.example")
+            for host in hosts:
+                with self.running_proxy(directory) as address:
+                    request = f"CONNECT {host}:80 HTTP/1.1\r\n\r\n".encode()
+                    self.assertEqual(rejected_status(address, request), 403)
+            self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([row["host"] for row in read_log(log_path)], list(hosts))
+
+    def test_default_port_and_log_location(self):
         with (
-            tempfile.TemporaryDirectory() as directory,
-            self.running_proxy(directory) as address,
-            client_socket(address) as client,
+            patch.dict(os.environ),
+            patch.object(sys, "argv", ["http_connect_proxy.py"]),
+            patch.object(proxy, "ConnectionLog") as connection_log,
+            patch.object(proxy, "ThreadedProxy") as server,
+            redirect_stdout(io.StringIO()) as stdout,
+            redirect_stderr(io.StringIO()) as stderr,
         ):
-            client.sendall(b"CONNECT example.com:80 HTTP/1.1\r\n\r\n")
-            self.assertIn(b"403 Forbidden", client.recv(4096))
+            os.environ.pop("TUNNEL_LOG_FILE", None)
+            proxy.main()
+            self.assertEqual(server.call_args.args[0], ("127.0.0.1", 18082))
+            log_path = Path.home() / ".local/state/vpn-proxy-tunnel/connections.jsonl"
+            connection_log.assert_called_once_with(log_path)
+            self.assertIn(str(log_path), stdout.getvalue() + stderr.getvalue())
 
     def test_occupied_port_exits_unsuccessfully(self):
-        with socket.socket() as occupied:
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             port = occupied.getsockname()[1]
             result = subprocess.run(
                 [sys.executable, str(REPO / "http_connect_proxy.py"), str(port)],
+                env=dict(os.environ, TUNNEL_LOG_FILE=str(Path(directory) / "connections.jsonl")),
                 capture_output=True, text=True, timeout=5, check=False,
             )
             self.assertNotEqual(result.returncode, 0)
@@ -224,7 +349,7 @@ class CommandLineTests(unittest.TestCase):
 
 
 class TunnelStartupTests(unittest.TestCase):
-    def run_tunnel(self, directory, port, check_proxy=False):
+    def run_tunnel(self, directory, port, check_proxy=False, log_path=None):
         root = Path(directory)
         launcher = root / "python-launcher"
         launcher.write_text(
@@ -252,6 +377,7 @@ class TunnelStartupTests(unittest.TestCase):
             TUNNEL_PYTHON_BIN=str(launcher),
             TUNNEL_REMOTE_HOST="unused-test-host",
             TUNNEL_PROXY_PORT=str(port),
+            TUNNEL_LOG_FILE=str(log_path if log_path is not None else root / "connections.jsonl"),
         )
         result = subprocess.run(
             ["bash", str(REPO / "proxy-tunnel.sh")], env=env,
@@ -275,6 +401,23 @@ class TunnelStartupTests(unittest.TestCase):
             result, ssh_called = self.run_tunnel(directory, port, check_proxy=True)
             self.assertTrue(ssh_called, result.stdout + result.stderr)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            log_path = Path(directory) / "connections.jsonl"
+            self.assertIn(str(log_path), result.stdout + result.stderr)
+            self.assertIn(str(REPO / "docs" / "connection-log-viewer.html"), result.stdout + result.stderr)
+            self.assertEqual(read_log(log_path)[0]["reason"], "port_not_allowed")
+
+    def test_unusable_log_path_never_starts_ssh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            # A directory where a regular file is expected fails even if run as root.
+            log_path = Path(directory) / "is-directory"
+            log_path.mkdir()
+            result, ssh_called = self.run_tunnel(directory, port, log_path=log_path)
+            self.assertFalse(ssh_called, result.stdout + result.stderr)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(log_path), result.stderr)
 
 
 if __name__ == "__main__":

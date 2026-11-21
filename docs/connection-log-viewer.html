@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>接続ログビューア | vpn-proxy-tunnel</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Yu Gothic UI", Meiryo, sans-serif;
+      color: #192e3d;
+      background: #f3f6f8;
+      line-height: 1.55;
+      --muted: #526576;
+      --line: #cfdbe2;
+      --accent: #075c63;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; border-top: 5px solid var(--accent); }
+    main { max-width: 86rem; margin: auto; padding: 2.2rem clamp(1rem, 3vw, 3rem) 3rem; }
+    h1 { margin: 0 0 1.1rem; font-size: clamp(1.65rem, 4vw, 2.35rem); letter-spacing: -.035em; }
+    h2 { margin: 0; font-size: 1.2rem; }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button, select, input[type=search] {
+      min-height: 2.65rem; border: 1px solid #99adb9; border-radius: .4rem; background: white;
+    }
+    button { padding: .45rem 1rem; }
+    button:hover:enabled { background: #edf5f4; }
+    button:disabled { color: #606e78; border-color: var(--line); background: #f4f6f7; cursor: default; }
+    :focus-visible { outline: 3px solid #187ab7; outline-offset: 3px; }
+    .drop {
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+      padding: 1.15rem 1.35rem; border: 2px dashed #8aabae; border-radius: .65rem; background: #f6fcfb;
+    }
+    .drop.over { border-color: var(--accent); background: #e0f1ee; }
+    #filename { display: block; overflow-wrap: anywhere; }
+    .hint, #zone, #range { color: var(--muted); font-size: .88rem; }
+    #choose { flex-shrink: 0; color: white; background: var(--accent); border-color: var(--accent); font-weight: 650; }
+    #choose:hover { background: #07474d; }
+    #notice { margin: .5rem 0 0; color: #744200; overflow-wrap: anywhere; }
+    #notice:empty { margin: 0; }
+    .summary {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; overflow: hidden;
+      margin: 1.25rem 0; background: var(--line); border: 1px solid var(--line); border-radius: .65rem;
+    }
+    .summary > div { padding: .85rem 1.15rem; background: #fff; }
+    dt { color: var(--muted); font-size: .875rem; font-weight: 650; }
+    dd { margin: .15rem 0 0; font-size: 1.65rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+    [data-tone=success] { color: #116544; }
+    [data-tone=denied] { color: #834d00; }
+    [data-tone=failure] { color: #a43638; }
+    .history { border: 1px solid var(--line); border-radius: .65rem; background: #fff; overflow: hidden; }
+    .tools { padding: 1rem 1.15rem; }
+    .heading, .filters, .pages { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1rem; }
+    .heading { justify-content: space-between; margin-bottom: .85rem; }
+    .filters label { display: grid; gap: .25rem; color: var(--muted); font-size: .875rem; font-weight: 650; }
+    .search { flex: 1 1 16rem; }
+    .filters input, .filters select { width: 100%; padding: .4rem .65rem; font-size: 1rem; font-weight: normal; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .91rem; }
+    th, td { padding: .7rem .8rem; text-align: left; vertical-align: top; border-top: 1px solid #e0e7eb; }
+    th:first-child, td:first-child { padding-left: 1.15rem; }
+    th { background: #edf3f5; color: #425765; font-size: .82rem; white-space: nowrap; }
+    tbody tr:nth-child(even) { background: #f8fafb; }
+    .when, .code, .badge { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .endpoint, .ip, .reason { overflow-wrap: anywhere; min-width: 8rem; }
+    .endpoint, .ip, .code { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .badge { display: inline-block; border-radius: .3rem; padding: .05rem .5rem; font-size: .84rem; font-weight: 700; }
+    .badge[data-tone=success] { background: #e3f4eb; }
+    .badge[data-tone=denied] { background: #fff0d2; }
+    .badge[data-tone=failure] { background: #fde9e9; }
+    #empty { margin: 0; padding: 2.3rem 1rem; text-align: center; color: var(--muted); }
+    .pages { padding: .7rem 1.15rem; justify-content: flex-end; border-top: 1px solid var(--line); }
+    #range { margin-right: auto; }
+    [hidden] { display: none !important; }
+    @media (max-width: 42rem) {
+      main { padding-top: 1.4rem; }
+      .drop { align-items: flex-start; flex-direction: column; }
+      .summary { grid-template-columns: repeat(2, 1fr); }
+      .filters { align-items: stretch; }
+      .heading { align-items: baseline; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>接続ログビューア</h1>
+  <section class="drop" id="drop" aria-label="ログファイルの読み込み">
+    <div>
+      <strong id="filename">JSONLファイルをここにドロップ</strong>
+      <span class="hint">最新の記録を確認するには、同じファイルをもう一度開いてください。</span>
+    </div>
+    <input type="file" id="file" accept=".jsonl,.ndjson,application/x-ndjson" hidden>
+    <button type="button" id="choose">ファイルを選択</button>
+  </section>
+  <p role="status" id="notice"></p>
+
+  <dl class="summary" aria-label="読み込んだ全件の集計">
+    <div><dt>総件数</dt><dd id="total">0</dd></div>
+    <div><dt>成功</dt><dd id="success" data-tone="success">0</dd></div>
+    <div><dt>拒否</dt><dd id="denied" data-tone="denied">0</dd></div>
+    <div><dt>失敗</dt><dd id="failure" data-tone="failure">0</dd></div>
+  </dl>
+
+  <section class="history" aria-labelledby="history-title">
+    <div class="tools">
+      <div class="heading"><h2 id="history-title">接続履歴</h2><span id="zone"></span></div>
+      <div class="filters">
+        <label class="search">宛先ホスト・IPを検索
+          <input id="query" type="search" placeholder="ホスト名またはIPの一部" autocomplete="off">
+        </label>
+        <label>結果で絞り込み
+          <select id="filter">
+            <option value="">すべての結果</option><option value="success">成功</option>
+            <option value="denied">拒否</option><option value="failure">失敗</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="scroll" tabindex="0" role="region" aria-label="接続履歴の表">
+      <table>
+        <thead><tr>
+          <th scope="col" aria-sort="descending">日時 ↓</th><th scope="col">宛先ホスト・ポート</th>
+          <th scope="col">接続先IP</th><th scope="col">結果</th><th scope="col">HTTP</th><th scope="col">理由</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p id="empty">ログファイルを選択してください。</p>
+    <div class="pages">
+      <span id="range" role="status">0件</span>
+      <button type="button" id="previous" hidden>前の100件</button>
+      <button type="button" id="next" hidden>次の100件</button>
+    </div>
+  </section>
+</main>
+<script>
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const results = new Map([['success', '成功'], ['denied', '拒否'], ['failure', '失敗']]);
+  const reasons = new Map([
+    ['connected', '上流に接続'], ['port_not_allowed', '443番以外の宛先'],
+    ['dns_error', '名前解決に失敗'], ['connect_error', '上流への接続に失敗'],
+    ['invalid_request', 'リクエスト形式が不正'], ['method_not_allowed', 'CONNECT以外のメソッド'],
+    ['header_too_large', 'ヘッダーの上限超過'], ['header_timeout', 'ヘッダー受信のタイムアウト'],
+    ['invalid_port', '宛先ポートが不正']
+  ]);
+  const dateFormat = new Intl.DateTimeFormat('ja-JP', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const numberFormat = new Intl.NumberFormat('ja-JP');
+  const pageSize = 100;
+  let records = [];
+  let filtered = [];
+  let fileLoaded = false;
+  let page = 0;
+  let loadNumber = 0;
+  byId('zone').textContent = 'タイムゾーン　' + dateFormat.resolvedOptions().timeZone;
+
+  function parseLine(line) {
+    const item = JSON.parse(line);
+    if (!item || !results.has(item.result) || typeof item.reason !== 'string' ||
+        !(item.host === null || typeof item.host === 'string') ||
+        !(item.ip === null || typeof item.ip === 'string') ||
+        !(item.port === null || Number.isInteger(item.port)) || !Number.isInteger(item.status) ||
+        typeof item.timestamp !== 'string') return null;
+    const timestamp = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(item.timestamp);
+    if (!timestamp) return null;
+    const fraction = (timestamp[2] || '').padEnd(9, '0');
+    const time = Date.parse(timestamp[1] + '.' + fraction.slice(0, 3) + timestamp[3]);
+    if (!Number.isFinite(time)) return null;
+    return { ...item, time, submillis: Number(fraction.slice(3)) };
+  }
+
+  async function loadFile(file) {
+    const currentLoad = ++loadNumber;
+    byId('notice').textContent = '読み込み中…';
+    try {
+      const content = await file.text();
+      if (currentLoad !== loadNumber) return;
+      const counts = { success: 0, denied: 0, failure: 0 };
+      const parsed = [];
+      let skipped = 0;
+      for (const line of content.split('\n')) {
+        if (!line.trim()) continue;
+        let item;
+        try { item = parseLine(line); } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+        if (!item) { skipped++; continue; }
+        parsed.push(item);
+        counts[item.result]++;
+      }
+      // For identical timestamps, display the most recently appended record first.
+      records = parsed.reverse().sort((a, b) => b.time - a.time || b.submillis - a.submillis);
+      fileLoaded = true;
+      byId('filename').textContent = file.name;
+      byId('notice').textContent = skipped ? '読み取れない行を ' + numberFormat.format(skipped) + ' 件スキップしました。' : '';
+      byId('total').textContent = numberFormat.format(records.length);
+      for (const key of results.keys()) byId(key).textContent = numberFormat.format(counts[key]);
+      applyFilters();
+    } catch {
+      if (currentLoad === loadNumber) byId('notice').textContent = file.name + ' を読み込めませんでした。もう一度選択してください。';
+    }
+  }
+
+  function applyFilters() {
+    const query = byId('query').value.trim().toLowerCase();
+    const result = byId('filter').value;
+    filtered = records.filter(item =>
+      (!result || item.result === result) && (!query ||
+        (item.host || '').toLowerCase().includes(query) || (item.ip || '').toLowerCase().includes(query)));
+    page = 0;
+    renderPage();
+  }
+
+  function endpoint(item) {
+    if (item.host === null) return '—';
+    if (item.port === null) return item.host;
+    const host = item.host.includes(':') && !item.host.startsWith('[') ? '[' + item.host + ']' : item.host;
+    return host + ':' + item.port;
+  }
+
+  function cell(row, value, className) {
+    const td = row.insertCell();
+    if (className) td.className = className;
+    td.textContent = value;
+    return td;
+  }
+
+  function renderPage() {
+    const start = page * pageSize;
+    const end = Math.min(start + pageSize, filtered.length);
+    const body = document.createDocumentFragment();
+    for (const item of filtered.slice(start, end)) {
+      const row = document.createElement('tr');
+      const when = cell(row, dateFormat.format(item.time), 'when');
+      when.title = item.timestamp;
+      cell(row, endpoint(item), 'endpoint');
+      cell(row, item.ip === null ? '—' : item.ip, 'ip');
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.dataset.tone = item.result;
+      badge.textContent = results.get(item.result);
+      row.insertCell().append(badge);
+      cell(row, String(item.status), 'code');
+      cell(row, reasons.get(item.reason) || item.reason, 'reason');
+      body.append(row);
+    }
+    byId('rows').replaceChildren(body);
+    byId('empty').hidden = filtered.length > 0;
+    if (fileLoaded) byId('empty').textContent = records.length ? '条件に一致する接続はありません。' : '読み取れる接続記録がありません。';
+    byId('range').textContent = filtered.length ?
+      numberFormat.format(filtered.length) + '件中 ' + numberFormat.format(start + 1) + '–' + numberFormat.format(end) + '件を表示' : '0件';
+    byId('previous').hidden = byId('next').hidden = filtered.length <= pageSize;
+    byId('previous').disabled = page === 0;
+    byId('next').disabled = end >= filtered.length;
+  }
+
+  byId('choose').addEventListener('click', () => byId('file').click());
+  byId('file').addEventListener('change', event => {
+    const [file] = event.target.files;
+    event.target.value = '';
+    if (file) loadFile(file);
+  });
+  const dropZone = byId('drop');
+  dropZone.addEventListener('dragover', event => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    dropZone.classList.add('over');
+  });
+  dropZone.addEventListener('dragleave', event => {
+    if (!dropZone.contains(event.relatedTarget)) dropZone.classList.remove('over');
+  });
+  dropZone.addEventListener('drop', event => {
+    event.preventDefault();
+    dropZone.classList.remove('over');
+    const [file] = event.dataTransfer.files;
+    if (file) loadFile(file);
+  });
+  byId('query').addEventListener('input', applyFilters);
+  byId('filter').addEventListener('change', applyFilters);
+  byId('previous').addEventListener('click', () => { page--; renderPage(); });
+  byId('next').addEventListener('click', () => { page++; renderPage(); });
+</script>
+</body>
+</html>
