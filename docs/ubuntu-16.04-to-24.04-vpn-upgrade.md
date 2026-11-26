@@ -24,7 +24,7 @@ LTSを飛ばさず、次の順に更新します。
 
 ```text
 更新対象ホストのAPT / curl / snapd
-  → http://127.0.0.1:18082
+  → http://127.0.0.1:65080
   → SSHリバース転送
   → VPN接続済みローカル端末のプロキシ
   → 接続先の443番
@@ -35,7 +35,7 @@ LTSを飛ばさず、次の順に更新します。
 - ホスト名の許可リストは廃止済みです。
 - CONNECT先のポートは443番限定です。通常のHTTP GETを中継するプロキシではありません。
 - ローカルの待受けとSSHのリモート転送要求は `127.0.0.1` です。SSHサーバー側の設定も公開範囲に影響します。
-- APTの取得先は `https://` に統一します。プロキシ自身のURLは `http://127.0.0.1:18082` で正しい設定です。
+- APTの取得先は `https://` に統一します。プロキシ自身のURLは `http://127.0.0.1:65080` で正しい設定です。
 - リモートホストの他ユーザーも、転送ポートからローカル端末やVPN経由で到達できる443番宛先へ接続可能です。
 
 ## 2. 会話で確認した環境と進捗
@@ -89,7 +89,7 @@ GPUジョブとコンテナは正常終了してから更新します。空き�
 VPNへ接続し、`vpn-proxy-tunnel` を取得したディレクトリで実行します。`YOUR_SSH_ALIAS` は対象ホストのSSH別名へ置き換えてください。
 
 ```bash
-TUNNEL_REMOTE_HOST=YOUR_SSH_ALIAS TUNNEL_PROXY_PORT=18082 \
+TUNNEL_REMOTE_HOST=YOUR_SSH_ALIAS TUNNEL_PROXY_PORT=65080 \
   ./proxy-tunnel.sh
 ```
 
@@ -100,6 +100,14 @@ ssh YOUR_SSH_ALIAS
 ```
 
 **以降のOS更新操作は、対象ホストのSSHセッションで実行します。**
+
+### 旧ポートから切り替える
+
+以前の `18082` を設定済みの場合は、ローカルの `.env` の `TUNNEL_PROXY_PORT` と対象ホストのプロキシURLを `65080` に揃えます。トンネルを停止して新しいポートで起動したら、対象ホストで利用中の設定を更新してください。
+
+- APTは `sudoedit /etc/apt/apt.conf.d/99vpn-proxy` で既存のプロキシURLを更新し、`apt-config shell proxy Acquire::https::Proxy` で確認します。
+- 既存の `~/upgrade-next-lts.sh` を使う場合は、`proxy_url` を `http://127.0.0.1:65080` に更新します。手動で実行するcurlコマンドでも同じURLを使用します。
+- Snapにプロキシを設定済みなら、`sudo snap set system proxy.https="http://127.0.0.1:65080"` で更新し、`sudo snap debug connectivity` で確認します。
 
 ## 5. 最初の一度だけ: APTをUbuntu標準のHTTPS取得先へ統一
 
@@ -137,7 +145,7 @@ deb https://archive.ubuntu.com/ubuntu xenial-backports main restricted universe 
 EOF
 
 cat > /etc/apt/apt.conf.d/99vpn-proxy <<'EOF'
-Acquire::https::Proxy "http://127.0.0.1:18082";
+Acquire::https::Proxy "http://127.0.0.1:65080";
 EOF
 SH
 ```
@@ -220,7 +228,7 @@ if [[ "${TERM:-}" == xterm-ghostty ]]; then
   export TERM=xterm-256color
 fi
 
-proxy_url=http://127.0.0.1:18082
+proxy_url=http://127.0.0.1:65080
 stage_dir="$(mktemp -d "/var/tmp/ubuntu-upgrade-${target}-XXXXXX")"
 cd "$stage_dir"
 
@@ -278,7 +286,7 @@ bash "$HOME/upgrade-next-lts.sh"
 
 ### 予備SSHの1022番
 
-1022番は更新中の予備SSH、18082番はプロキシ用です。用途は異なります。
+1022番は更新中の予備SSH、65080番はプロキシ用です。用途は異なります。
 
 ```bash
 ssh -p 1022 YOUR_SSH_ALIAS
@@ -306,7 +314,7 @@ APTのプロキシ設定や、アップグレーダーのシェルの環境変�
 接続失敗の確認画面では `n` で一度中止し、対象ホストで設定・確認します。
 
 ```bash
-sudo snap set system proxy.https="http://127.0.0.1:18082"
+sudo snap set system proxy.https="http://127.0.0.1:65080"
 sudo snap debug connectivity
 ```
 
@@ -329,7 +337,7 @@ AppStream cache update completed, but some metadata was ignored due to errors.
 |---|---|
 | `gpgv: Good signature` | 署名検証成功。会話ではUbuntu Archive Automatic Signing Key (2012)による検証成功を確認 |
 | `NO_PUBKEY`、`BAD signature`、署名検証失敗 | 展開・実行を続行しない。取得元、`ubuntu-keyring`、取得ファイルを確認 |
-| `Connection refused` | VPN、トンネル、対象ホスト、18082番、再起動後の張り直しを確認 |
+| `Connection refused` | VPN、トンネル、対象ホスト、65080番、再起動後の張り直しを確認 |
 | `403 Forbidden` | CONNECT先が443番か確認。現在はホスト名制限なし |
 | `405 Method Not Allowed` | HTTPの通常リクエストをHTTPS専用プロキシへ送っていないか確認 |
 | HTTPの取得先で名前解決失敗 | APTの取得先がHTTPSであるか確認 |

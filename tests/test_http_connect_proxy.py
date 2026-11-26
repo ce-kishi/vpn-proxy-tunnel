@@ -329,7 +329,7 @@ class CommandLineTests(unittest.TestCase):
         ):
             os.environ.pop("TUNNEL_LOG_FILE", None)
             proxy.main()
-            self.assertEqual(server.call_args.args[0], ("127.0.0.1", 18082))
+            self.assertEqual(server.call_args.args[0], ("127.0.0.1", 65080))
             log_path = Path.home() / ".local/state/vpn-proxy-tunnel/connections.jsonl"
             connection_log.assert_called_once_with(log_path)
             self.assertIn(str(log_path), stdout.getvalue() + stderr.getvalue())
@@ -349,6 +349,34 @@ class CommandLineTests(unittest.TestCase):
 
 
 class TunnelStartupTests(unittest.TestCase):
+    def test_single_tunnel_uses_default_port_on_both_ends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = root / "python-launcher"
+            launcher.write_text(
+                '#!/bin/sh\n'
+                '[ "$1" = "-c" ] && exit 0\n'
+                '[ "$2" = "65080" ] && [ "$3" = "--ready-file" ] || exit 2\n'
+                ': > "$4"\n'
+                'exec sleep 30\n'
+            )
+            launcher.chmod(0o700)
+            ssh = root / "ssh"
+            ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            ssh.chmod(0o700)
+            env = dict(
+                os.environ,
+                PATH=str(root) + os.pathsep + os.environ["PATH"],
+                TUNNEL_PYTHON_BIN=str(launcher),
+                TUNNEL_REMOTE_HOST="unused-test-host",
+            )
+            env.pop("TUNNEL_PROXY_PORT", None)
+            result = subprocess.run(
+                ["/bin/bash", str(REPO / "proxy-tunnel.sh")], env=env,
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            self.assertIn("127.0.0.1:65080:127.0.0.1:65080", result.stdout.splitlines())
+
     def run_tunnel(self, directory, port, check_proxy=False, log_path=None):
         root = Path(directory)
         launcher = root / "python-launcher"
@@ -404,7 +432,9 @@ class TunnelStartupTests(unittest.TestCase):
             log_path = Path(directory) / "connections.jsonl"
             self.assertIn(str(log_path), result.stdout + result.stderr)
             self.assertIn(str(REPO / "docs" / "connection-log-viewer.html"), result.stdout + result.stderr)
-            self.assertEqual(read_log(log_path)[0]["reason"], "port_not_allowed")
+            row, = read_log(log_path)
+            self.assertEqual(row["reason"], "port_not_allowed")
+            self.assertEqual(row["source_server"], "unused-test-host")
 
     def test_unusable_log_path_never_starts_ssh(self):
         with tempfile.TemporaryDirectory() as directory:

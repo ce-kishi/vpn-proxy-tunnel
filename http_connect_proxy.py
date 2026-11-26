@@ -22,6 +22,15 @@ from typing import final
 
 MAX_HEADER = 64 * 1024
 DEFAULT_LOG_FILE = "~/.local/state/vpn-proxy-tunnel/connections.jsonl"
+LOG_VIEWER = Path(__file__).resolve().parent / "docs" / "connection-log-viewer.html"
+
+
+def connection_log_path() -> Path:
+    return Path(os.environ.get("TUNNEL_LOG_FILE") or DEFAULT_LOG_FILE).expanduser().absolute()
+
+
+def print_log_paths(path: Path) -> None:
+    print(f"Connection log: {path}\nLog viewer: {LOG_VIEWER}", file=sys.stderr, flush=True)
 
 
 def loggable_host(host: str | None) -> str | None:
@@ -68,7 +77,8 @@ class ConnectionLog:
                 self._fd = None
 
     def record(
-        self, status: HTTPStatus, reason: str, host: str | None, port: int | None, ip: str | None
+        self, status: HTTPStatus, reason: str, host: str | None, port: int | None, ip: str | None,
+        *, source_server: str | None = None,
     ) -> None:
         if status == HTTPStatus.OK:
             result = "success"
@@ -85,6 +95,8 @@ class ConnectionLog:
             "result": result,
             "reason": reason,
         }
+        if source_server is not None:
+            event["source_server"] = source_server
         line = (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             with self._lock:
@@ -106,7 +118,9 @@ class ConnectHandler(socketserver.BaseRequestHandler):
         self, status: HTTPStatus, reason: str, host: str | None = None,
         port: int | None = None, ip: str | None = None,
     ) -> bool:
-        self.server.connection_log.record(status, reason, host, port, ip)
+        self.server.connection_log.record(
+            status, reason, host, port, ip, source_server=self.server.source_server,
+        )
         phrase = "Connection Established" if status == HTTPStatus.OK else status.phrase
         try:
             self.request.sendall(f"HTTP/1.1 {status.value} {phrase}\r\n\r\n".encode("ascii"))
@@ -234,30 +248,37 @@ class ThreadedProxy(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], connection_log: ConnectionLog) -> None:
+    def __init__(
+        self, address: tuple[str, int], connection_log: ConnectionLog, *,
+        source_server: str | None = None,
+    ) -> None:
         self.connection_log = connection_log
+        self.source_server = source_server
         super().__init__(address, ConnectHandler)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", nargs="?", type=int, default=18082)
+    parser.add_argument("port", nargs="?", type=int, default=65080)
     parser.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--source-server", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
-    log_path = Path(os.environ.get("TUNNEL_LOG_FILE") or DEFAULT_LOG_FILE).expanduser().absolute()
-    viewer = Path(__file__).resolve().parent / "docs" / "connection-log-viewer.html"
+    log_path = connection_log_path()
+    source_server = loggable_host(args.source_server.rsplit("@", 1)[-1])
     with ExitStack() as resources:
         try:
             log = resources.enter_context(ConnectionLog(log_path))
         except OSError as exc:
             parser.exit(1, f"Could not open connection log {log_path}: {exc}\n")
         try:
-            server = resources.enter_context(ThreadedProxy(("127.0.0.1", args.port), log))
+            server = resources.enter_context(
+                ThreadedProxy(("127.0.0.1", args.port), log, source_server=source_server)
+            )
         except OSError as exc:
             parser.exit(1, f"Could not start proxy: {exc}\n")
-        print(f"Connection log: {log_path}\nLog viewer: {viewer}", file=sys.stderr, flush=True)
+        print_log_paths(log_path)
         if args.ready_file is not None:
             args.ready_file.write_text("ready\n", encoding="ascii")
         server.serve_forever()
